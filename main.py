@@ -3703,6 +3703,166 @@ async def rcon_command(command: str) -> str:
 
 
 # =====================================================
+# /WARNS — VIEW WARNINGS
+# /GETTLG — LOOK UP A PLAYER
+# =====================================================
+
+def format_warn_deadline(value: str | None) -> str:
+    if not value:
+        return "Перманентно"
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt.astimezone(MOSCOW_TZ).strftime("%d.%m.%Y в %H:%M")
+    except (TypeError, ValueError):
+        return str(value)
+
+
+async def cmd_warns(message: Message):
+    if not message.from_user:
+        return
+    account = get_account(message.from_user.id)
+    if not account:
+        await message.reply("Ваш аккаунт не найден или недоступен.")
+        return
+
+    rank = account.get("rank")
+    is_staff = rank in STAFF_RANKS
+    is_regular = rank in {"player", "rest"}
+    if not is_staff and not is_regular:
+        await message.reply("Команда доступна игрокам и персоналу CloverTeam.")
+        return
+
+    now = moscow_now()
+    if is_staff:
+        with db_connect() as conn:
+            ids = [int(row["telegram_id"]) for row in conn.execute(
+                "SELECT DISTINCT telegram_id FROM warn_history WHERE status='active'"
+            ).fetchall()]
+            for telegram_id in ids:
+                refresh_warn_count(conn, telegram_id, now)
+            rows = conn.execute(
+                """
+                SELECT w.telegram_id, w.reason, w.expires_at, u.telegram_username,
+                       u.minecraft_nickname
+                FROM warn_history w
+                LEFT JOIN users u ON u.telegram_id = w.telegram_id
+                WHERE w.status='active'
+                ORDER BY lower(COALESCE(u.telegram_username, u.minecraft_nickname, '')), w.id
+                """
+            ).fetchall()
+            conn.commit()
+
+        if not rows:
+            await message.reply("Активных варнов у участников нет.")
+            return
+        grouped = {}
+        for row in rows:
+            tid = int(row["telegram_id"])
+            grouped.setdefault(tid, {
+                "username": row["telegram_username"] or "",
+                "minecraft": row["minecraft_nickname"] or "",
+                "warns": []
+            })
+            grouped[tid]["warns"].append(row)
+
+        lines = ["<b>Варны игроков:</b>", ""]
+        for tid, data in grouped.items():
+            label = ("@" + data["username"].lstrip("@")) if data["username"] else (
+                data["minecraft"] or str(tid)
+            )
+            lines.append(f"<b>{safe_html(label)} — {len(data['warns'])}/3</b>")
+            for warn in data["warns"]:
+                deadline = format_warn_deadline(warn["expires_at"])
+                lines.append(
+                    f"|-- До {safe_html(deadline)} по причине «{safe_html(warn['reason'])}»"
+                )
+            lines.append("")
+
+        chunk = ""
+        for line in lines:
+            candidate = (chunk + "\n" + line).strip()
+            if len(candidate) > 3900 and chunk:
+                await message.answer(chunk)
+                chunk = line
+            else:
+                chunk = candidate
+        if chunk:
+            await message.answer(chunk)
+        return
+
+    with db_connect() as conn:
+        count = refresh_warn_count(conn, message.from_user.id, now)
+        rows = conn.execute(
+            """
+            SELECT reason, expires_at FROM warn_history
+            WHERE telegram_id=? AND status='active' ORDER BY id
+            """,
+            (message.from_user.id,)
+        ).fetchall()
+        conn.commit()
+
+    username = account.get("telegram") or ""
+    label = ("@" + username.lstrip("@")) if username else (
+        account.get("minecraft") or str(message.from_user.id)
+    )
+    lines = [
+        f"<b>Варны участника {safe_html(label)}</b>",
+        "",
+        f"<b>Всего {count} из 3</b>"
+    ]
+    for index, warn in enumerate(rows, start=1):
+        deadline = format_warn_deadline(warn["expires_at"])
+        lines.append(
+            f"{index}. До {safe_html(deadline)} по причине «{safe_html(warn['reason'])}»"
+        )
+    await message.reply("\n".join(lines))
+
+
+async def cmd_gettlg(message: Message):
+    if not message.from_user:
+        return
+    account = get_account(message.from_user.id)
+    if not account or account.get("rank") not in STAFF_RANKS:
+        await message.reply("Команда доступна персоналу ранга helper и выше.")
+        return
+
+    identifier = extract_command(message)
+    if not identifier or len(identifier.split()) != 1:
+        await message.reply(
+            "Использование: <code>/gettlg &lt;Telegram ID / username / Minecraft nickname&gt;</code>"
+        )
+        return
+    target = get_warn_target(identifier)
+    if not target:
+        await message.reply("Игрок не найден в базе данных CloverTeam.")
+        return
+
+    is_rest = bool(get_rest_period(target["telegram_id"]))
+    with db_connect() as conn:
+        active_ban = conn.execute(
+            """
+            SELECT 1 FROM bans
+            WHERE telegram_id=? AND unbanned_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+            LIMIT 1
+            """,
+            (target["telegram_id"], moscow_iso(moscow_now()))
+        ).fetchone() is not None
+
+    username = target["username"]
+    username_display = "@" + username.lstrip("@") if username else "Не указан"
+    minecraft = target["minecraft"] or "Не указан"
+    await message.reply(
+        "<b>Информация об игроке</b>\n\n"
+        f"TLG: {safe_html(username_display)}\n"
+        f"ID: <code>{target['telegram_id']}</code>\n"
+        f"Minecraft: <code>{safe_html(minecraft)}</code>\n\n"
+        f"В ресте: {'Да' if is_rest else 'Нет'}\n"
+        f"Забанен: {'Да' if active_ban else 'Нет'}"
+    )
+
+
+# =====================================================
 # /WARN — PLAYER WARNINGS
 # =====================================================
 
@@ -3937,7 +4097,7 @@ async def cmd_warn(message: Message):
         )
         return
 
-    until_text = "перманентно" if days == 0 else expires_at
+    until_text = "Перманентно" if days == 0 else format_warn_deadline(expires_at)
     try:
         await message.bot.send_message(
             target_id,
@@ -6782,6 +6942,9 @@ async def main():
         cmd_unwarn,
         Command("unwarn")
     )
+
+    dp.message.register(cmd_warns, Command("warns"))
+    dp.message.register(cmd_gettlg, Command("gettlg"))
 
     dp.message.register(cmd_ban, Command("ban"))
     dp.message.register(cmd_unban, Command("unban"))
